@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import "./style.css";
+import "./call-fullscreen.css";
 
 const workerUrl = import.meta.env.DEV
   ? `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}/ws`
@@ -40,7 +41,9 @@ export function Call({ roomId, onSessionEnded }) {
   const [sessionId, setSessionId] = useState("");
   const [recording, setRecording] = useState(false);
   const [recordingError, setRecordingError] = useState("");
+  const [tutorVideoFullscreen, setTutorVideoFullscreen] = useState(false);
   const localRef = useRef(null), remoteRef = useRef(null);
+  const remoteTileRef = useRef(null);
   const socketRef = useRef(null), pcRef = useRef(null), streamRef = useRef(null);
   const qualityDeadlineRef = useRef(null);
   const candidateQueue = useRef([]), recorderRef = useRef(null), uploadRef = useRef(null);
@@ -55,6 +58,65 @@ export function Call({ roomId, onSessionEnded }) {
   const onSessionEndedRef = useRef(onSessionEnded);
 
   useEffect(() => { onSessionEndedRef.current = onSessionEnded; }, [onSessionEnded]);
+
+  useEffect(() => {
+    const syncFullscreen = () => {
+      setTutorVideoFullscreen(
+        document.fullscreenElement === remoteTileRef.current ||
+        document.webkitFullscreenElement === remoteTileRef.current,
+      );
+    };
+    const exitFallbackFullscreen = event => {
+      if (event.key === "Escape" && !document.fullscreenElement &&
+        !document.webkitFullscreenElement &&
+        remoteTileRef.current?.classList.contains("remote-tile-fullscreen")) {
+        setTutorVideoFullscreen(false);
+      }
+    };
+    document.addEventListener("fullscreenchange", syncFullscreen);
+    document.addEventListener("webkitfullscreenchange", syncFullscreen);
+    document.addEventListener("keydown", exitFallbackFullscreen);
+    return () => {
+      document.removeEventListener("fullscreenchange", syncFullscreen);
+      document.removeEventListener("webkitfullscreenchange", syncFullscreen);
+      document.removeEventListener("keydown", exitFallbackFullscreen);
+    };
+  }, []);
+
+  const toggleTutorVideoFullscreen = async () => {
+    const tile = remoteTileRef.current;
+    if (!tile) return;
+    const isFullscreen = document.fullscreenElement === tile ||
+      document.webkitFullscreenElement === tile;
+    if (isFullscreen) {
+      const exitFullscreen = document.exitFullscreen || document.webkitExitFullscreen;
+      if (exitFullscreen) {
+        try {
+          await exitFullscreen.call(document);
+        } catch {
+          setTutorVideoFullscreen(false);
+        }
+      } else {
+        setTutorVideoFullscreen(false);
+      }
+      return;
+    }
+    if (tutorVideoFullscreen) {
+      setTutorVideoFullscreen(false);
+      return;
+    }
+    const requestFullscreen = tile.requestFullscreen || tile.webkitRequestFullscreen;
+    if (requestFullscreen) {
+      try {
+        await requestFullscreen.call(tile);
+        return;
+      } catch {
+        setTutorVideoFullscreen(true);
+        return;
+      }
+    }
+    setTutorVideoFullscreen(true);
+  };
 
   useEffect(() => {
     if (!sessionId) return undefined;
@@ -496,8 +558,22 @@ export function Call({ roomId, onSessionEnded }) {
     <section className="call-layout">
       <div className="stage">
         <div className="video-grid">
-          <article className="video-tile remote-tile">
+          <article
+            ref={remoteTileRef}
+            className={`video-tile remote-tile ${tutorVideoFullscreen ? "remote-tile-fullscreen" : ""}`}
+          >
             <video ref={remoteRef} autoPlay playsInline />
+            {((myRole === "student" && otherRole === "tutor" && peerCount > 1) || tutorVideoFullscreen) && (
+              <button
+                className="tutor-video-fullscreen"
+                type="button"
+                aria-label={tutorVideoFullscreen ? "Exit full screen" : "View tutor video full screen"}
+                title={tutorVideoFullscreen ? "Exit full screen" : "Full screen"}
+                onClick={toggleTutorVideoFullscreen}
+              >
+                {tutorVideoFullscreen ? "Exit full screen" : "Full screen"}
+              </button>
+            )}
             {peerCount < 2 && <div className="waiting"><div className="waiting-orbit">✦</div><strong>Waiting for your tutor or student</strong><span>Your private one-to-one session is ready.</span></div>}
             <span className="tile-name">Other participant{otherRole && ` (${otherRole})`}</span><Quality quality={remoteQuality} />
           </article>

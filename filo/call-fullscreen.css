@@ -1,0 +1,62 @@
+.tutor-video-fullscreen {
+  position: absolute;
+  z-index: 2;
+  top: 12px;
+  left: 12px;
+  min-height: 42px;
+  padding: 0 13px;
+  border: 1px solid #ffffff35;
+  border-radius: 9px;
+  background: #101713e8;
+  color: #f4f3ef;
+  font-size: 12px;
+  font-weight: 600;
+  touch-action: manipulation;
+}
+
+.remote-tile-fullscreen,
+.remote-tile:fullscreen {
+  position: fixed;
+  z-index: 9999;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
+  max-height: none;
+  aspect-ratio: auto;
+  border: 0;
+  border-radius: 0;
+  background: #000;
+}
+
+.remote-tile-fullscreen video,
+.remote-tile:fullscreen video {
+  object-fit: contain;
+}
+
+.remote-tile-fullscreen .tutor-video-fullscreen,
+.remote-tile:fullscreen .tutor-video-fullscreen {
+  top: max(12px, env(safe-area-inset-top));
+  left: max(12px, env(safe-area-inset-left));
+}
+
+.remote-tile-fullscreen .quality,
+.remote-tile:fullscreen .quality {
+  top: max(12px, env(safe-area-inset-top));
+  right: max(12px, env(safe-area-inset-right));
+}
+
+.remote-tile-fullscreen .tile-name,
+.remote-tile:fullscreen .tile-name {
+  bottom: max(12px, env(safe-area-inset-bottom));
+  left: max(12px, env(safe-area-inset-left));
+}
+
+@media (max-width: 680px) {
+  .tutor-video-fullscreen {
+    min-height: 44px;
+    padding: 0 14px;
+    font-size: 13px;
+  }
+}
