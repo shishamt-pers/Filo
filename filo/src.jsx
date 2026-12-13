@@ -11,37 +11,12 @@ const iceServers = (() => {
 const turnConfigured = iceServers.some(server =>
   (Array.isArray(server.urls) ? server.urls : [server.urls]).some(url => typeof url === "string" && url.startsWith("turn:")),
 );
-const randomRoom = () => crypto.randomUUID().replaceAll("-", "");
-const stamp = value => new Date(value).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 const humanDuration = seconds => `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-const endReasons = {
-  peer_left: "Peer left",
-  intentional_leave: "Intentional hang-up",
-  network_issue: "Network problem reported",
-  connection_lost: "Connection lost (network or app closed)",
-  timeout_25m: "25-minute session limit",
-  error: "Server error",
-  closed: "Server shutdown",
-};
-const endReasonLabel = reason => endReasons[reason] || "Session ended";
-
 async function responseJson(response) {
   const text = await response.text();
-  if (!text) throw new Error(`Admin API returned an empty response (HTTP ${response.status}). Check the Vercel API route deployment.`);
+  if (!text) throw new Error(`API returned an empty response (HTTP ${response.status}).`);
   try { return JSON.parse(text); }
-  catch { throw new Error(`Admin API returned a non-JSON response (HTTP ${response.status}). Check the Vercel API route deployment.`); }
-}
-
-function App() {
-  const [route, setRoute] = useState(window.location.pathname);
-  useEffect(() => {
-    const change = () => setRoute(window.location.pathname);
-    window.addEventListener("popstate", change);
-    return () => window.removeEventListener("popstate", change);
-  }, []);
-  if (route.startsWith("/admin")) return <Admin />;
-  const roomId = route.match(/^\/call\/([a-zA-Z0-9_-]{3,80})\/?$/)?.[1];
-  return roomId ? <Call roomId={roomId} /> : <Home />;
+  catch { throw new Error(`API returned a non-JSON response (HTTP ${response.status}).`); }
 }
 
 function navigate(path) {
@@ -49,61 +24,70 @@ function navigate(path) {
   window.dispatchEvent(new PopStateEvent("popstate"));
 }
 
-function Home() {
-  const [room, setRoom] = useState("");
-  return <main className="landing">
-    <header className="brand"><span className="brand-mark">f</span> filo <a href="/admin" onClick={e => { e.preventDefault(); navigate("/admin"); }}>Admin</a></header>
-    <section className="hero">
-      <div className="eyebrow"><span className="pulse" /> PRIVATE, DIRECT VIDEO CALLS</div>
-      <h1>Good conversations<br /><em>start here.</em></h1>
-      <p>One link. Two people. A little more human connection.</p>
-      <button className="primary large" onClick={() => navigate(`/call/${randomRoom()}`)}>Start a call <span>↗</span></button>
-      <div className="join-card">
-        <div><strong>Have a room code?</strong><small>Join someone who’s already waiting.</small></div>
-        <form onSubmit={e => { e.preventDefault(); if (room.trim()) navigate(`/call/${room.trim()}`); }}>
-          <input value={room} onChange={e => setRoom(e.target.value)} placeholder="Enter room code" maxLength="80" aria-label="Room code" />
-          <button className="secondary">Join room</button>
-        </form>
-      </div>
-      <div className="privacy-note"><span>✦</span> Private two-person classes · Automatically recorded for participants</div>
-    </section>
-  </main>;
-}
-
-export function Call({ roomId }) {
+export function Call({ roomId, onSessionEnded }) {
   const [status, setStatus] = useState("Connecting");
   const [error, setError] = useState("");
-  const [messages, setMessages] = useState([]);
-  const [draft, setDraft] = useState("");
   const [localQuality, setLocalQuality] = useState({ level: "Unknown", note: "Waiting for connection" });
   const [remoteQuality, setRemoteQuality] = useState({ level: "Unknown", note: "Waiting for peer" });
   const [joinedAt, setJoinedAt] = useState(null);
   const [elapsed, setElapsed] = useState(0);
   const [myRole, setMyRole] = useState("");
   const [otherRole, setOtherRole] = useState("");
-  const [callEndMessage, setCallEndMessage] = useState("");
-  const [warning, setWarning] = useState(false);
   const [muted, setMuted] = useState(false);
   const [cameraOff, setCameraOff] = useState(false);
-  const [chatOpen, setChatOpen] = useState(true);
   const [peerCount, setPeerCount] = useState(1);
+  const [sessionDoubt, setSessionDoubt] = useState(null);
+  const [sessionId, setSessionId] = useState("");
   const [recording, setRecording] = useState(false);
   const [recordingError, setRecordingError] = useState("");
-  const localRef = useRef(null), remoteRef = useRef(null), chatEndRef = useRef(null);
+  const localRef = useRef(null), remoteRef = useRef(null);
   const socketRef = useRef(null), pcRef = useRef(null), streamRef = useRef(null);
-  const myRoleRef = useRef(""), otherRoleRef = useRef("");
   const qualityDeadlineRef = useRef(null);
   const candidateQueue = useRef([]), recorderRef = useRef(null), uploadRef = useRef(null);
+  const recorderStoppedRef = useRef(Promise.resolve());
+  const stopRequestedRef = useRef(false);
   const mediaContextRef = useRef(null), recordingStreamRef = useRef(null), drawRef = useRef(null);
-  const idRef = useRef(null), startedRef = useRef(false), uploadQueue = useRef(Promise.resolve());
+  const startedRef = useRef(false), uploadQueue = useRef(Promise.resolve());
   const leaveAfterRecordingRef = useRef(false);
   const statsPrevious = useRef({ at: 0, bytes: 0 });
   const endedRef = useRef(false);
+  const sessionIdRef = useRef("");
+  const onSessionEndedRef = useRef(onSessionEnded);
+
+  useEffect(() => { onSessionEndedRef.current = onSessionEnded; }, [onSessionEnded]);
+
+  useEffect(() => {
+    if (!sessionId) return undefined;
+    let active = true;
+    const timer = setInterval(async () => {
+      try {
+        const response = await fetch(`/api/tutoring/sessions/${sessionId}/status`, {
+          headers: { Authorization: `Bearer ${localStorage.getItem("filo-token")}` },
+        });
+        const data = await responseJson(response);
+        if (!response.ok) throw new Error(data.error || "Could not check the session status.");
+        if (active && data.status === "ended" && !endedRef.current) {
+          endedRef.current = true;
+          setStatus("Session ended");
+          onSessionEndedRef.current?.(sessionIdRef.current);
+        }
+      } catch (pollError) {
+        if (active) setError(pollError.message);
+      }
+    }, 3000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [sessionId]);
 
   const stopRecorder = useCallback(async () => {
     const recorder = recorderRef.current;
-    if (recorder && recorder.state !== "inactive") recorder.stop();
-    recorderRef.current = null;
+    if (recorder) {
+      if (recorder.state !== "inactive") recorder.stop();
+      await recorderStoppedRef.current;
+      if (recorderRef.current === recorder) recorderRef.current = null;
+    }
     cancelAnimationFrame(drawRef.current);
     recordingStreamRef.current?.getTracks().forEach(track => track.stop());
     recordingStreamRef.current = null;
@@ -152,6 +136,33 @@ export function Call({ roomId }) {
     });
     recordingStreamRef.current = mixed;
     recorderRef.current = recorder;
+    let resolveRecorderStopped;
+    const recorderStopped = new Promise(resolve => { resolveRecorderStopped = resolve; });
+    recorder.onstop = async () => {
+      try {
+        await uploadQueue.current;
+        const { token: auth, uploadUrl: url } = uploadRef.current || {};
+        if (auth) {
+          const response = await fetch(url, { method: "DELETE", headers: { Authorization: `Bearer ${auth}` } });
+          if (!response.ok && response.status !== 401 && response.status !== 404) {
+            throw new Error("Could not finalize the recording.");
+          }
+        }
+        if (leaveAfterRecordingRef.current) {
+          leaveAfterRecordingRef.current = false;
+          if (socketRef.current?.readyState === WebSocket.OPEN) {
+            socketRef.current.send(JSON.stringify({ type: "leave" }));
+          }
+        }
+      } catch {
+        setRecordingError("Could not finalize the recording.");
+      } finally {
+        uploadRef.current = null;
+        if (recorderRef.current === recorder) recorderRef.current = null;
+        setRecording(false);
+        resolveRecorderStopped();
+      }
+    };
     uploadRef.current = { token, uploadUrl };
     recorder.ondataavailable = event => {
       if (!event.data.size) return;
@@ -159,29 +170,20 @@ export function Call({ roomId }) {
       if (!auth) return;
       uploadQueue.current = uploadQueue.current.then(async () => {
         const response = await fetch(url, { method: "POST", headers: { Authorization: `Bearer ${auth}`, "Content-Type": "video/webm" }, body: event.data });
-        if (!response.ok) throw new Error("Recording upload failed");
+        if (!response.ok) {
+          const message = await response.text();
+          throw new Error(message || `Recording upload failed (HTTP ${response.status}).`);
+        }
       }).catch(e => setRecordingError(e.message));
     };
-    recorder.onstop = async () => {
-      await uploadQueue.current;
-      const { token: auth, uploadUrl: url } = uploadRef.current || {};
-      if (auth) {
-        try {
-          const response = await fetch(url, { method: "DELETE", headers: { Authorization: `Bearer ${auth}` } });
-          if (!response.ok && response.status !== 401 && response.status !== 404) throw new Error("Could not finalize the recording.");
-        }
-        catch { setRecordingError("Could not finalize the recording."); }
-      }
+    try {
+      recorder.start(1_000);
+      recorderStoppedRef.current = recorderStopped;
+    } catch (startError) {
+      recorderRef.current = null;
       uploadRef.current = null;
-      setRecording(false);
-      if (leaveAfterRecordingRef.current) {
-        leaveAfterRecordingRef.current = false;
-        if (socketRef.current?.readyState === WebSocket.OPEN) {
-          socketRef.current.send(JSON.stringify({ type: "leave" }));
-        }
-      }
-    };
-    recorder.start(10_000);
+      throw startError;
+    }
     setRecording(true);
     setRecordingError("");
   }, []);
@@ -197,7 +199,10 @@ export function Call({ roomId }) {
           body: JSON.stringify({ roomId }),
         });
         const ticketData = await ticketResponse.json();
-        if (!ticketResponse.ok) throw new Error(ticketData.error || "Sign in to join this class.");
+        if (!ticketResponse.ok) throw new Error(ticketData.error || "Sign in to join this session.");
+        sessionIdRef.current = ticketData.sessionId;
+        setSessionId(ticketData.sessionId);
+        setSessionDoubt(ticketData.doubt || null);
         const media = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
         if (!active) { media.getTracks().forEach(t => t.stop()); return; }
         streamRef.current = media;
@@ -207,20 +212,17 @@ export function Call({ roomId }) {
         url.searchParams.set("ticket", ticketData.ticket);
         const socket = new WebSocket(url);
         socketRef.current = socket;
-        socket.onopen = () => setStatus("Waiting for another person");
+        socket.onopen = () => setStatus("Waiting for your tutor or student");
         socket.onerror = () => setError("Could not connect to the call server. Check your connection and try again.");
         socket.onmessage = async event => {
           const msg = JSON.parse(event.data);
           if (msg.type === "joined") {
-            idRef.current = msg.id;
-            myRoleRef.current = msg.role || "";
             setMyRole(msg.role || "");
             const other = msg.peers.find(peer => peer.id !== msg.id);
-            otherRoleRef.current = other?.role || "";
             setOtherRole(other?.role || "");
             setPeerCount(msg.peers.length || 1);
             if (other) setRemoteQuality({ level: other.quality, note: other.note });
-            setStatus(msg.peers.length ? "Connecting to peer" : "Waiting for another person");
+            setStatus(msg.peers.length ? "Connecting" : "Waiting for your tutor or student");
             if (other) {
               clearTimeout(qualityDeadlineRef.current);
               qualityDeadlineRef.current = setTimeout(() => {
@@ -228,8 +230,8 @@ export function Call({ roomId }) {
                 const quality = { level: "Poor", note: "Connection not established; check network or TURN settings" };
                 setLocalQuality(quality);
                 setError(turnConfigured
-                  ? "The room is reachable, but video could not connect. Check both networks or your TURN server settings."
-                  : "The room is reachable, but this network needs a TURN relay for video. Configure VITE_ICE_SERVERS_JSON with your TURN server.");
+                  ? "The session is ready, but video could not connect. Check both networks or your TURN server settings."
+                  : "The session is ready, but this network needs a TURN relay for video. Configure VITE_ICE_SERVERS_JSON with your TURN server.");
                 socket.send(JSON.stringify({ type: "telemetry", quality }));
               }, 12_000);
             }
@@ -278,9 +280,8 @@ export function Call({ roomId }) {
               };
             }
           } else if (msg.type === "peer_joined") {
-            otherRoleRef.current = msg.peer.role || "";
             setOtherRole(msg.peer.role || "");
-            setPeerCount(2); setStatus("Connecting to peer");
+            setPeerCount(2); setStatus("Connecting");
             const pc = pcRef.current;
             clearTimeout(qualityDeadlineRef.current);
             qualityDeadlineRef.current = setTimeout(() => {
@@ -288,8 +289,8 @@ export function Call({ roomId }) {
               const quality = { level: "Poor", note: "Connection not established; check network or TURN settings" };
               setLocalQuality(quality);
               setError(turnConfigured
-                ? "The room is reachable, but video could not connect. Check both networks or your TURN server settings."
-                : "The room is reachable, but this network needs a TURN relay for video. Configure VITE_ICE_SERVERS_JSON with your TURN server.");
+                ? "The session is ready, but video could not connect. Check both networks or your TURN server settings."
+                : "The session is ready, but this network needs a TURN relay for video. Configure VITE_ICE_SERVERS_JSON with your TURN server.");
               socket.send(JSON.stringify({ type: "telemetry", quality }));
             }, 12_000);
             if (pc && !startedRef.current) {
@@ -310,40 +311,43 @@ export function Call({ roomId }) {
               if (pc.remoteDescription) await pc.addIceCandidate(msg.data.candidate);
               else candidateQueue.current.push(msg.data.candidate);
             }
-          } else if (msg.type === "chat") {
-            setMessages(items => [...items, msg].slice(-300));
           } else if (msg.type === "peer_quality") {
             setRemoteQuality({ level: msg.quality, note: msg.note });
           } else if (msg.type === "telemetry_ack") {
             setLocalQuality({ level: msg.quality, note: msg.note });
-          } else if (msg.type === "time_warning") {
-            setWarning(true);
           } else if (msg.type === "record:started") {
             setRecording(true);
             setRecordingError("");
           } else if (msg.type === "record:upload_token") {
             const uploadUrl = import.meta.env.DEV ? `${window.location.origin}/recording/${roomId}` : msg.uploadUrl;
-            try { await setupRecorder(msg.token, uploadUrl); }
+            stopRequestedRef.current = false;
+            try {
+              await setupRecorder(msg.token, uploadUrl);
+              if (stopRequestedRef.current && recorderRef.current) await stopRecorder();
+            }
             catch {
               setRecordingError("Could not initialize recording in this browser.");
+              uploadRef.current = null;
+              if (recorderRef.current?.state === "inactive") recorderRef.current = null;
               socket.send(JSON.stringify({ type: "record:stop" }));
             }
           } else if (msg.type === "record:stopped") {
             if (recorderRef.current) await stopRecorder();
             setRecording(false);
+          } else if (msg.type === "record:stop_requested") {
+            stopRequestedRef.current = true;
+            if (recorderRef.current) await stopRecorder();
           } else if (msg.type === "record:error") {
             setRecordingError(msg.message);
           } else if (msg.type === "call_ended") {
-            endedRef.current = true;
-            setStatus("Call ended");
-            const actor = msg.endedByRole
-              ? `${msg.endedByRole === myRoleRef.current ? "You" : msg.endedByRole === otherRoleRef.current ? "The other participant" : msg.endedByRole} (${msg.endedByRole})`
-              : "The server";
-            setCallEndMessage(`${actor} ended the call: ${endReasonLabel(msg.reason)}.`);
-            uploadRef.current = null;
-            if (recorderRef.current) await stopRecorder();
-            setRecording(false);
-            setPeerCount(0);
+            if (!endedRef.current) {
+              endedRef.current = true;
+              setStatus("Session ended");
+              if (recorderRef.current) await stopRecorder();
+              setRecording(false);
+              setPeerCount(0);
+              onSessionEndedRef.current?.(sessionIdRef.current);
+            }
           } else if (msg.type === "error") setError(msg.message);
           if (msg.type === "call_started") {
             startedRef.current = true;
@@ -357,9 +361,9 @@ export function Call({ roomId }) {
           if (active && event.code === 1008) {
             if (event.reason.toLowerCase().includes("ended")) {
               endedRef.current = true;
-              setStatus("Call ended");
-              setCallEndMessage("This call has ended. Create a new call to continue.");
-            } else setError("This room already has two participants.");
+              setStatus("Session ended");
+              onSessionEndedRef.current?.(sessionIdRef.current);
+            } else setError("This session is not available in another call window.");
           } else if (active && !endedRef.current) setStatus("Disconnected");
         };
       } catch (e) {
@@ -447,18 +451,9 @@ export function Call({ roomId }) {
     return () => clearInterval(timer);
   }, []);
 
-  useEffect(() => { chatEndRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages]);
-
-  const sendChat = e => {
-    e.preventDefault();
-    const text = draft.trim();
-    if (!text || socketRef.current?.readyState !== WebSocket.OPEN) return;
-    socketRef.current.send(JSON.stringify({ type: "chat", text }));
-    setDraft("");
-  };
-  const leave = () => {
+  const leave = async () => {
     if (endedRef.current) {
-      navigate("/");
+      onSessionEndedRef.current?.(sessionIdRef.current);
       return;
     }
     if (socketRef.current?.readyState === WebSocket.OPEN) {
@@ -469,25 +464,42 @@ export function Call({ roomId }) {
       } else {
         socketRef.current.send(JSON.stringify({ type: "leave" }));
       }
-    } else navigate("/");
+      return;
+    }
+    if (!sessionIdRef.current) {
+      onSessionEndedRef.current?.("");
+      return;
+    }
+    setStatus("Ending session…");
+    try {
+      const response = await fetch(`/api/tutoring/sessions/${sessionIdRef.current}/cancel`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${localStorage.getItem("filo-token")}` },
+      });
+      const data = await responseJson(response);
+      if (!response.ok) throw new Error(data.error || "Could not end the session.");
+      endedRef.current = true;
+      onSessionEndedRef.current?.(sessionIdRef.current);
+    } catch (leaveError) {
+      setError(leaveError.message);
+    }
   };
   return <main className="call-shell">
     <header className="call-top">
-      <button className="wordmark" onClick={() => navigate("/")}> <span className="brand-mark">f</span> filo</button>
-      <div className="room-info"><span className="status-dot" />{status}<span className="room-code">{roomId}</span><button className="tiny" onClick={() => navigator.clipboard.writeText(`${location.origin}/call/${roomId}`)}>Copy invite link</button></div>
-      <div className="top-right">{joinedAt && <span className="timer">{humanDuration(elapsed)}</span>}<button className="danger small" onClick={leave}>{endedRef.current ? "Back home" : "Leave call"}</button></div>
+      <button className="wordmark" onClick={leave}> <span className="brand-mark">f</span> filo</button>
+      <div className="room-info"><span className="status-dot" />{status}{sessionDoubt && <span className="room-code">{sessionDoubt.subject} · Class {sessionDoubt.classLevel}</span>}</div>
+      <div className="top-right">{joinedAt && <span className="timer">{humanDuration(elapsed)}</span>}<button className="danger small" onClick={leave}>{endedRef.current ? "Back to dashboard" : "Leave session"}</button></div>
     </header>
-    {error && <div className="notice error-notice">{error}<button onClick={() => navigate("/")}>Back home</button></div>}
-    {callEndMessage && <div className="notice warn-notice">{callEndMessage}</div>}
-    {warning && <div className="notice warn-notice">This session will end in 2 minutes. Wrap up your conversation.</div>}
-    {recording && <div className="notice record-notice"><span className="record-dot" /> This class is being recorded automatically, as disclosed before sign-in.</div>}
+    {error && <div className="notice error-notice">{error}<button onClick={leave}>Back to dashboard</button></div>}
+    {sessionDoubt?.question && <div className="notice session-question"><strong>{sessionDoubt.subject} · Class {sessionDoubt.classLevel}</strong><p>{sessionDoubt.question}</p></div>}
+    {recording && <div className="notice record-notice"><span className="record-dot" /> This tutoring session is being recorded automatically, as disclosed before sign-in.</div>}
     {recordingError && <div className="notice error-notice">{recordingError}</div>}
-    <section className={`call-layout ${chatOpen ? "" : "chat-hidden"}`}>
+    <section className="call-layout">
       <div className="stage">
         <div className="video-grid">
           <article className="video-tile remote-tile">
             <video ref={remoteRef} autoPlay playsInline />
-            {peerCount < 2 && <div className="waiting"><div className="waiting-orbit">✦</div><strong>Waiting for someone to join</strong><span>Share the invite link to get started.</span></div>}
+            {peerCount < 2 && <div className="waiting"><div className="waiting-orbit">✦</div><strong>Waiting for your tutor or student</strong><span>Your private one-to-one session is ready.</span></div>}
             <span className="tile-name">Other participant{otherRole && ` (${otherRole})`}</span><Quality quality={remoteQuality} />
           </article>
           <article className={`video-tile local-tile ${cameraOff ? "camera-off" : ""}`}>
@@ -499,21 +511,9 @@ export function Call({ roomId }) {
         <div className="controls">
           <button className={`control ${muted ? "active" : ""}`} onClick={() => { streamRef.current?.getAudioTracks().forEach(t => { t.enabled = muted; }); setMuted(!muted); }}><span>{muted ? "◌" : "◖"}</span>{muted ? "Unmute" : "Mute"}</button>
           <button className={`control ${cameraOff ? "active" : ""}`} onClick={() => { streamRef.current?.getVideoTracks().forEach(t => { t.enabled = cameraOff; }); setCameraOff(!cameraOff); }}><span>▣</span>{cameraOff ? "Camera on" : "Camera off"}</button>
-          <button className={`control chat-toggle ${chatOpen ? "active" : ""}`} onClick={() => setChatOpen(!chatOpen)}><span>▤</span>Chat</button>
         </div>
-        <p className="consent-caption">Classes are recorded automatically and saved securely for the student and teacher. The recording starts when both people join.</p>
+        <p className="consent-caption">Tutoring sessions are recorded automatically and saved securely. Recording starts when both people join.</p>
       </div>
-      {chatOpen && <aside className="chat-panel">
-        <div className="chat-heading"><div><strong>Messages</strong><small>Only visible to people in this call</small></div><button className="icon-btn" onClick={() => setChatOpen(false)} aria-label="Close chat">×</button></div>
-        <div className="messages">
-          {!messages.length && <div className="chat-empty"><span>✉</span><strong>Say hello</strong><p>Messages are shared only with the other participant and aren't saved.</p></div>}
-          {messages.map(message => <div key={message.id} className={`message ${message.from === idRef.current ? "mine" : ""}`}>
-            <div className="message-meta">{message.from === idRef.current ? "You" : "Other participant"}<time>{stamp(message.at)}</time></div>
-            <p>{message.text}</p>
-          </div>)}<div ref={chatEndRef} />
-        </div>
-        <form className="chat-form" onSubmit={sendChat}><input value={draft} onChange={e => setDraft(e.target.value)} placeholder="Write a message..." maxLength="2000" /><button className="send-btn" disabled={!draft.trim()} aria-label="Send message">↗</button></form>
-      </aside>}
     </section>
   </main>;
 }
@@ -611,11 +611,11 @@ function Admin() {
         </tbody></table></div>}
       </section> : <section className="admin-card">
         <div className="card-title"><div><h2>Recent meetings</h2><p>Latest 100 completed sessions.</p></div><span className="records-count">{sessions.length} records</span></div>
-        {!sessions.length ? <div className="empty-table">Completed calls will appear here.</div> : <div className="table-scroll"><table><thead><tr><th>STARTED</th><th>SECOND JOINED</th><th>ENDED</th><th>DURATION</th><th>PARTICIPANTS</th><th>ENDED BY</th><th>END REASON</th><th>RECORDING</th></tr></thead><tbody>
-          {sessions.map(item => <tr key={item._id}><td>{new Date(item.startedAt).toLocaleString()}</td><td>{item.secondJoinedAt ? new Date(item.secondJoinedAt).toLocaleString() : "—"}</td><td>{item.endedAt ? new Date(item.endedAt).toLocaleString() : "—"}</td><td>{humanDuration(item.durationSec || 0)}</td><td>{item.peakParticipants === 2 ? "2 peers" : "Solo"}</td><td>{item.endedByRole ? <span className="participant-state" title={item.endedByPeerId || ""}>{item.endedByRole}{item.endedByPeerId ? ` · ${item.endedByPeerId.slice(-6)}` : ""}</span> : "System"}</td><td><span className="reason">{endReasonLabel(item.endReason)}</span></td><td>{item.recordingKey ? <button className="play-link" onClick={() => openRecording(item._id)}>↗ Play / download</button> : "—"}</td></tr>)}
+        {!sessions.length ? <div className="empty-table">Completed tutoring sessions will appear here.</div> : <div className="table-scroll"><table><thead><tr><th>STARTED</th><th>SECOND JOINED</th><th>ENDED</th><th>DURATION</th><th>PARTICIPANTS</th><th>RECORDING</th></tr></thead><tbody>
+          {sessions.map(item => <tr key={item._id}><td>{new Date(item.startedAt).toLocaleString()}</td><td>{item.secondJoinedAt ? new Date(item.secondJoinedAt).toLocaleString() : "—"}</td><td>{item.endedAt ? new Date(item.endedAt).toLocaleString() : "—"}</td><td>{humanDuration(item.durationSec || 0)}</td><td>{item.peakParticipants === 2 ? "2 people" : "Solo"}</td><td>{item.recordingKey ? <button className="play-link" onClick={() => openRecording(item._id)}>↗ Play / download</button> : "—"}</td></tr>)}
         </tbody></table></div>}
       </section>}
-      <p className="admin-footnote">Connection metrics are live snapshots. Chat messages are never stored. Recording access links expire after 5 minutes.</p>
+      <p className="admin-footnote">Connection metrics are live snapshots. Session details are saved securely, and recording access links expire after 5 minutes.</p>
     </div>
     {playingUrl && <div className="modal-backdrop" onClick={() => setPlayingUrl("")}><div className="recording-modal" onClick={e => e.stopPropagation()}><button className="icon-btn close-modal" onClick={() => setPlayingUrl("")}>×</button><video src={playingUrl} controls autoPlay /><a className="primary" href={playingUrl} target="_blank" rel="noreferrer">Open / download recording</a></div></div>}
   </main>;

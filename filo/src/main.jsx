@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Call } from '../src.jsx';
 import './styles.css';
@@ -9,7 +9,7 @@ const tutorAccountBehaviours = ['Not activated', ...studentAccountBehaviours];
 const tutorReviewStatuses = ['Good', 'Average', 'Not acceptable'];
 const initialPath = window.location.pathname;
 const initialCallRoom = initialPath.match(/^\/call\/([a-zA-Z0-9_-]{3,80})\/?$/)?.[1] || '';
-const randomRoomId = () => crypto.randomUUID().replaceAll('-', '');
+const initialReviewSession = initialPath.match(/^\/review\/([a-f\d]{24})\/?$/i)?.[1] || '';
 
 async function request(path, { token, ...options } = {}) {
   const response = await fetch(`/api${path}`, {
@@ -358,24 +358,54 @@ function Stars({ value = 0 }) {
   return <span className="stars" aria-label={`${value} out of 5 stars`}>{Array.from({ length: 5 }, (_, index) => <span key={index} className={index < Math.round(value) ? 'star-filled' : ''}>★</span>)}</span>;
 }
 
-function ClassHub({ onStartClass, onJoinClass }) {
+function ClassHub() {
   const [recordings, setRecordings] = useState([]);
-  const [roomCode, setRoomCode] = useState('');
   const [error, setError] = useState('');
   const [playingUrl, setPlayingUrl] = useState('');
   const [loadingId, setLoadingId] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [nextCursor, setNextCursor] = useState(null);
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const [appliedFilters, setAppliedFilters] = useState({ from: '', to: '' });
+  const requestId = useRef(0);
   const token = localStorage.getItem('filo-token');
 
-  async function loadRecordings() {
+  async function loadRecordings({ after = '', filters = appliedFilters, append = false } = {}) {
+    const currentRequestId = ++requestId.current;
+    const query = new URLSearchParams();
+    if (after) query.set('after', after);
+    if (filters.from) query.set('from', new Date(filters.from).toISOString());
+    if (filters.to) query.set('to', new Date(filters.to).toISOString());
+    setLoading(true);
+    setError('');
     try {
-      const data = await request('/classes/recordings', { token });
-      setRecordings(data.sessions || []);
+      const data = await request(`/classes/recordings?${query}`, { token });
+      if (currentRequestId !== requestId.current) return;
+      setRecordings((current) => append ? [...current, ...(data.sessions || [])] : (data.sessions || []));
+      setNextCursor(data.nextCursor || null);
     } catch (loadError) {
-      setError(loadError.message);
+      if (currentRequestId === requestId.current) setError(loadError.message);
+    } finally {
+      if (currentRequestId === requestId.current) setLoading(false);
     }
   }
 
-  useEffect(() => { loadRecordings(); }, []);
+  useEffect(() => {
+    loadRecordings({ filters: appliedFilters });
+    return () => { requestId.current += 1; };
+  }, [appliedFilters]);
+
+  function applyFilters(event) {
+    event.preventDefault();
+    setAppliedFilters({ from, to });
+  }
+
+  function clearFilters() {
+    setFrom('');
+    setTo('');
+    setAppliedFilters({ from: '', to: '' });
+  }
 
   async function playRecording(id) {
     setError('');
@@ -390,36 +420,31 @@ function ClassHub({ onStartClass, onJoinClass }) {
     }
   }
 
-  function join(event) {
-    event.preventDefault();
-    const code = roomCode.trim();
-    if (!/^[a-zA-Z0-9_-]{3,80}$/.test(code)) {
-      setError('Enter a valid class code.');
-      return;
-    }
-    onJoinClass(code);
-  }
-
   return (
     <section className="class-hub dashboard-card">
       <div className="class-hub-heading">
-        <div><span className="eyebrow">YOUR CLASSES</span><h2>Learn together.</h2><p>Start a live class, join by invite code, or revisit a recording.</p></div>
-        <button className="button button-dark" onClick={onStartClass}>Start a class <span aria-hidden="true">↗</span></button>
+        <div><span className="eyebrow">YOUR LEARNING</span><h2>Past sessions.</h2><p>Find a previous class and replay its recording when available.</p></div>
       </div>
-      <form className="class-join-form" onSubmit={join}>
-        <label htmlFor="class-code">Have an invite code?</label>
-        <input id="class-code" value={roomCode} onChange={(event) => setRoomCode(event.target.value)} placeholder="Paste class code" maxLength="80" />
-        <button className="button button-quiet">Join class</button>
-      </form>
       {error && <div className="form-error" role="alert">{error}</div>}
       <div className="class-recordings">
-        <h3>Past class recordings</h3>
-        {!recordings.length ? <p className="class-empty">Your saved recordings will appear here after a class ends.</p> : recordings.map((session) => (
+        <h3>Previous sessions</h3>
+        <form className="recording-filters" onSubmit={applyFilters}>
+          <label>From<input type="datetime-local" value={from} onChange={(event) => setFrom(event.target.value)} /></label>
+          <label>To<input type="datetime-local" value={to} onChange={(event) => setTo(event.target.value)} /></label>
+          <button className="button button-dark" disabled={loading}>Filter</button>
+          <button type="button" className="button button-quiet" onClick={clearFilters} disabled={loading}>Clear</button>
+        </form>
+        {!recordings.length ? <p className="class-empty">{loading ? 'Loading your sessions…' : 'No previous sessions match this date and time range.'}</p> : recordings.map((session) => (
           <div className="class-recording-row" key={session._id}>
-            <div><strong>{new Date(session.startedAt).toLocaleDateString()}</strong><span>{new Date(session.startedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} · {Math.floor((session.durationSec || 0) / 60)} min</span></div>
-            <button className="text-button" onClick={() => playRecording(session._id)} disabled={loadingId === session._id}>{loadingId === session._id ? 'Loading…' : 'Watch recording ↗'}</button>
+            <div><strong>{new Date(session.startedAt).toLocaleString()}</strong><span>{Math.floor((session.durationSec || 0) / 60)} min</span></div>
+            {session.hasRecording
+              ? <button className="text-button" onClick={() => playRecording(session._id)} disabled={loadingId === session._id}>{loadingId === session._id ? 'Loading…' : 'Watch recording ↗'}</button>
+              : session.recordingDeletedAt
+                ? <span className="recording-deleted">Recording deleted by admin</span>
+                : <span className="recording-unavailable">Recording unavailable</span>}
           </div>
         ))}
+        {nextCursor && <button className="button button-quiet recording-load-more" onClick={() => loadRecordings({ after: nextCursor, filters: appliedFilters, append: true })} disabled={loading}>{loading ? 'Loading…' : 'Load 10 more sessions'}</button>}
       </div>
       {playingUrl && <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && setPlayingUrl('')}>
         <section className="profile-modal recording-viewer" role="dialog" aria-modal="true" aria-label="Class recording">
@@ -432,17 +457,165 @@ function ClassHub({ onStartClass, onJoinClass }) {
   );
 }
 
-function Dashboard({ profile: initialProfile, onLogout, onStartClass, onJoinClass }) {
+function TutorRequests({ profile, onJoinSession }) {
+  const [offers, setOffers] = useState([]);
+  const [error, setError] = useState('');
+  const [acceptingId, setAcceptingId] = useState('');
+  const token = localStorage.getItem('filo-token');
+
+  const loadOffers = useCallback(async () => {
+    const data = await request('/tutoring/offers', { token });
+    setOffers(data.offers || []);
+    setError('');
+  }, [token]);
+
+  useEffect(() => {
+    if (profile.accountStatus !== 'online') {
+      setOffers([]);
+      return undefined;
+    }
+    let active = true;
+    let loading = false;
+    const poll = async () => {
+      if (loading) return;
+      loading = true;
+      try {
+        const data = await request('/tutoring/offers', { token });
+        if (active) {
+          setOffers(data.offers || []);
+          setError('');
+        }
+      } catch (loadError) {
+        if (active) setError(loadError.message);
+      } finally {
+        loading = false;
+      }
+    };
+    poll();
+    const timer = window.setInterval(poll, 2500);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [profile.accountStatus, token]);
+
+  async function accept(offer) {
+    setAcceptingId(offer.id);
+    setError('');
+    try {
+      const data = await request(`/tutoring/doubts/${offer.id}/accept`, {
+        method: 'POST',
+        token,
+      });
+      onJoinSession(data.roomId);
+    } catch (acceptError) {
+      setError(acceptError.message);
+      setAcceptingId('');
+      loadOffers().catch((loadError) => setError(loadError.message));
+    }
+  }
+
+  if (profile.accountStatus !== 'online') return null;
+  return (
+    <section className="incoming-requests">
+      <div className="incoming-heading"><span className="eyebrow">STUDENT DOUBTS</span><strong>Incoming tutoring requests</strong></div>
+      {error && <div className="form-error" role="alert">{error}</div>}
+      {!offers.length && !error && <p className="class-empty">You’re online. New matching doubts will appear here.</p>}
+      {offers.map((offer) => (
+        <article className="incoming-request" key={offer.id}>
+          <div className="incoming-request-copy">
+            <div className="incoming-request-meta"><strong>{offer.studentName}</strong><span>Class {offer.classLevel} · {offer.subject}</span></div>
+            <p>{offer.question || 'The student shared an image with their doubt.'}</p>
+            {offer.imageUrl && <a href={offer.imageUrl} target="_blank" rel="noreferrer"><img className="incoming-doubt-image" src={offer.imageUrl} alt="Image attached to the student's doubt" /></a>}
+          </div>
+          <button className="button button-lime" onClick={() => accept(offer)} disabled={Boolean(acceptingId)}>
+            {acceptingId === offer.id ? 'Connecting…' : 'Accept'} <span aria-hidden="true">↗</span>
+          </button>
+        </article>
+      ))}
+    </section>
+  );
+}
+
+function Dashboard({ profile: initialProfile, onLogout, onJoinSession, onReviewSession }) {
   const [profile, setProfile] = useState(initialProfile);
   const [editing, setEditing] = useState(false);
   const [question, setQuestion] = useState('');
   const [subject, setSubject] = useState('');
   const [image, setImage] = useState('');
+  const [imageFile, setImageFile] = useState(null);
   const [connecting, setConnecting] = useState(false);
+  const [doubtId, setDoubtId] = useState('');
   const [error, setError] = useState('');
   const [availabilitySaving, setAvailabilitySaving] = useState(false);
   const isTutor = profile.role === 'tutor';
   const online = profile.accountStatus === 'online';
+  const token = localStorage.getItem('filo-token');
+
+  useEffect(() => {
+    if (!isTutor) return;
+    let active = true;
+    const refreshProfile = () => {
+      request('/me', { token }).then(({ profile: freshProfile }) => {
+        if (active) setProfile(freshProfile);
+      }).catch((loadError) => {
+        if (active) setError(loadError.message);
+      });
+    };
+    refreshProfile();
+    if (profile.accountStatus !== 'busy') return () => { active = false; };
+    const timer = window.setInterval(refreshProfile, 2500);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [isTutor, profile.accountStatus, token]);
+
+  useEffect(() => {
+    if (isTutor) return undefined;
+    let active = true;
+    request('/tutoring/active', { token }).then(({ doubt, reviewSessionId }) => {
+      if (!active) return;
+      if (reviewSessionId) {
+        onReviewSession(reviewSessionId);
+        return;
+      }
+      if (!doubt) return;
+      setDoubtId(doubt.id);
+      setConnecting(true);
+      if (doubt.status === 'accepted' && doubt.roomId) onJoinSession(doubt.roomId);
+    }).catch((loadError) => {
+      if (active) setError(loadError.message);
+    });
+    return () => { active = false; };
+  }, [isTutor, onJoinSession, onReviewSession, token]);
+
+  useEffect(() => {
+    if (isTutor || !doubtId || !connecting) return undefined;
+    let active = true;
+    const poll = async () => {
+      try {
+        const { doubt } = await request(`/tutoring/doubts/${doubtId}`, { token });
+        if (!active) return;
+        if (doubt.status === 'accepted' && doubt.roomId) {
+          onJoinSession(doubt.roomId);
+        } else if (['unmatched', 'cancelled', 'ended'].includes(doubt.status)) {
+          setConnecting(false);
+          setDoubtId('');
+          if (doubt.status === 'unmatched') setError('No matching tutor is online right now. Please try again in a little while.');
+          if (doubt.status === 'ended') setError('The session did not start in time. Please post your doubt again.');
+        }
+      } catch (pollError) {
+        if (active) setError(pollError.message);
+      }
+    };
+    const timer = window.setInterval(poll, 2000);
+    poll();
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [connecting, doubtId, isTutor, onJoinSession, token]);
 
   async function setAvailability(status) {
     setError('');
@@ -464,22 +637,24 @@ function Dashboard({ profile: initialProfile, onLogout, onStartClass, onJoinClas
   function selectImage(event) {
     const file = event.target.files?.[0];
     if (!file) return;
-    if (!file.type.startsWith('image/')) {
-      setError('Please choose an image file.');
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      setError('Please choose a JPEG, PNG, or WebP image.');
       return;
     }
     if (file.size > 5 * 1024 * 1024) {
       setError('Please choose an image smaller than 5 MB.');
       return;
     }
+    setError('');
+    setImageFile(file);
     const reader = new FileReader();
     reader.onload = () => setImage(String(reader.result));
     reader.readAsDataURL(file);
   }
 
-  function startConnect(event) {
+  async function startConnect(event) {
     event.preventDefault();
-    if (!question.trim() && !image) {
+    if (!question.trim() && !imageFile) {
       setError('Add a question or a picture so we know what you need help with.');
       return;
     }
@@ -489,6 +664,35 @@ function Dashboard({ profile: initialProfile, onLogout, onStartClass, onJoinClas
     }
     setError('');
     setConnecting(true);
+    try {
+      const created = await request('/tutoring/doubts', {
+        method: 'POST',
+        token,
+        body: JSON.stringify({ question: question.trim(), subject, hasImage: Boolean(imageFile) }),
+      });
+      if (imageFile) {
+        await request(`/tutoring/doubts/${created.doubtId}/image`, {
+          method: 'PUT',
+          token,
+          headers: { 'Content-Type': imageFile.type },
+          body: imageFile,
+        });
+      }
+      const result = await request(`/tutoring/doubts/${created.doubtId}/connect`, {
+        method: 'POST',
+        token,
+      });
+      if (result.status === 'unmatched') {
+        setConnecting(false);
+        setError('No matching tutor is online right now. Please try again in a little while.');
+        return;
+      }
+      setDoubtId(created.doubtId);
+      if (result.status === 'accepted' && result.roomId) onJoinSession(result.roomId);
+    } catch (connectError) {
+      setConnecting(false);
+      setError(connectError.message);
+    }
   }
 
   return (
@@ -501,7 +705,6 @@ function Dashboard({ profile: initialProfile, onLogout, onStartClass, onJoinClas
         </div>
       </header>
       <main className="dashboard-main">
-        <ClassHub onStartClass={onStartClass} onJoinClass={onJoinClass} />
         {isTutor && error && <div className="form-error dashboard-error" role="alert">{error}</div>}
         {isTutor ? (
           <div className="tutor-dashboard">
@@ -509,11 +712,12 @@ function Dashboard({ profile: initialProfile, onLogout, onStartClass, onJoinClas
               <div><span className="eyebrow">YOUR SPACE ON FILO</span><h1>Hi, {profile.name.split(' ')[0]}<span className="greeting-dot">.</span></h1><p>Ready to make a question feel a little smaller?</p></div>
               <div className="welcome-flower">✳</div>
             </section>
+            <TutorRequests profile={profile} onJoinSession={onJoinSession} />
             <div className="dashboard-grid">
               <section className="dashboard-card availability-card">
                 <div className="card-title-row"><div><span className="eyebrow">YOUR AVAILABILITY</span><h2>{online ? 'You’re online.' : 'You’re offline.'}</h2></div><span className={`status-pill${online ? ' status-online' : ''}`}><i />{profile.accountStatus}</span></div>
                 <p>{online ? 'Students can see you’re around.' : 'Switch on when you’re ready to help.'}</p>
-                <button className={`availability-toggle${online ? ' is-on' : ''}`} onClick={() => setAvailability(online ? 'offline' : 'online')} aria-pressed={online}><span /></button>
+                <button className={`availability-toggle${online ? ' is-on' : ''}`} onClick={() => setAvailability(online ? 'offline' : 'online')} aria-pressed={online} disabled={availabilitySaving || profile.accountStatus === 'busy'}><span /></button>
                 <span className="toggle-caption">{online ? 'Available to connect' : 'Not available right now'}</span>
               </section>
               <section className="dashboard-card rating-card">
@@ -536,31 +740,121 @@ function Dashboard({ profile: initialProfile, onLogout, onStartClass, onJoinClas
         ) : (
           <div className="student-dashboard">
             <div className="student-intro"><span className="eyebrow">A QUESTION IS A GREAT PLACE TO START</span><h1>What are we figuring out today<span className="greeting-dot">?</span></h1><p>It doesn’t have to be perfect. Just start wherever you are.</p></div>
-            <section className="dashboard-card availability-card student-availability-card">
-              <div className="card-title-row"><div><span className="eyebrow">YOUR AVAILABILITY</span><h2>{profile.availability === 'Busy' ? 'You’re busy.' : 'You’re not busy.'}</h2></div></div>
-              <p>Set whether you’re available for help. This won’t change automatically.</p>
-              <label>Availability<select value={profile.availability || 'Not busy'} disabled={availabilitySaving} onChange={(event) => setAvailability(event.target.value)}><option value="Not busy">Not busy</option><option value="Busy">Busy</option></select></label>
-            </section>
             <form className="question-card" onSubmit={startConnect}>
               <div className="question-card-heading"><span className="question-badge">✳</span><div><h2>Your question, your way.</h2><p>Type it out or share a picture of the tricky bit.</p></div></div>
               <label className="question-input-label" htmlFor="student-question">What would you like help with?</label>
-              <textarea id="student-question" value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="I’m stuck on..." rows="5" disabled={connecting} />
+              <textarea id="student-question" value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="I’m stuck on..." rows="5" maxLength="3000" disabled={connecting} />
               <div className="question-tools">
                 <label className="upload-button"><span>＋</span> Add a picture<input type="file" accept="image/*" capture="environment" onChange={selectImage} disabled={connecting} /></label>
-                <span className="upload-help">JPG or PNG · up to 5 MB</span>
+                <span className="upload-help">JPEG, PNG, or WebP · up to 5 MB</span>
               </div>
-              {image && <div className="image-preview"><img src={image} alt="Your question upload preview" /><button type="button" onClick={() => setImage('')} aria-label="Remove picture">×</button></div>}
+              {image && <div className="image-preview"><img src={image} alt="Your question upload preview" /><button type="button" onClick={() => { setImage(''); setImageFile(null); }} aria-label="Remove picture">×</button></div>}
               <div className="subject-row"><label htmlFor="subject">Choose a subject</label><select id="subject" value={subject} onChange={(event) => setSubject(event.target.value)} disabled={connecting}><option value="">Select one</option>{subjects.map((item) => <option value={item} key={item}>{item}</option>)}</select></div>
               {error && <div className="form-error" role="alert">{error}</div>}
-              <button className="button button-lime connect-button" type="submit" disabled={connecting}>{connecting ? 'Finding your connection…' : 'Connect to a teacher'} <span aria-hidden="true">{connecting ? '✳' : '↗'}</span></button>
+              <button className="button button-lime connect-button" type="submit" disabled={connecting}>{connecting ? 'Finding your tutor…' : 'Connect to a tutor'} <span aria-hidden="true">{connecting ? '✳' : '↗'}</span></button>
               {connecting && <div className="connecting-panel" role="status"><span className="connecting-spinner" /><div><strong>Connecting you with a tutor</strong><p>We’re getting your {subject.toLowerCase()} question ready. Hang tight, this won’t take long.</p></div></div>}
             </form>
             <p className="privacy-note">Your question is just between you and your tutor.</p>
           </div>
         )}
+        <ClassHub />
       </main>
       {editing && <ProfileForm profile={profile} onSave={setProfile} onClose={() => setEditing(false)} />}
     </div>
+  );
+}
+
+function ReviewPage({ sessionId, onDone }) {
+  const [details, setDetails] = useState(null);
+  const [rating, setRating] = useState(0);
+  const [feedback, setFeedback] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
+  const token = localStorage.getItem('filo-token');
+
+  useEffect(() => {
+    let active = true;
+    let loading = false;
+    const load = async () => {
+      if (loading) return;
+      loading = true;
+      try {
+        const data = await request(`/tutoring/sessions/${sessionId}`, { token });
+        if (!active || data.ready === false) return;
+        setDetails(data);
+        if (data.session.rating) {
+          setRating(data.session.rating);
+          setFeedback(data.session.feedback || '');
+          setSubmitted(true);
+        }
+        setError('');
+      } catch (loadError) {
+        if (active) setError(loadError.message);
+      } finally {
+        loading = false;
+      }
+    };
+    load();
+    const timer = window.setInterval(load, 1200);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [sessionId, token]);
+
+  async function submit(event) {
+    event.preventDefault();
+    if (!rating) {
+      setError('Choose a star rating before submitting.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await request(`/tutoring/sessions/${sessionId}/review`, {
+        method: 'POST',
+        token,
+        body: JSON.stringify({ rating, feedback }),
+      });
+      setSubmitted(true);
+      onDone();
+    } catch (submitError) {
+      setError(submitError.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <main className="review-page">
+      <header className="dashboard-header"><Brand /></header>
+      <section className="session-review-card">
+        <span className="eyebrow">{submitted ? 'THANK YOU FOR LEARNING WITH US' : 'SESSION COMPLETE'}</span>
+        <h1>{submitted ? 'Thanks for your feedback.' : 'How was your session?'}</h1>
+        {details ? <>
+          <p className="review-session-summary">Your {details.doubt?.subject || 'tutoring'} session with {details.tutorName || 'your tutor'}.</p>
+          {details.doubt?.question && <blockquote>{details.doubt.question}</blockquote>}
+        </> : <p className="review-session-summary">Loading your session details…</p>}
+        {submitted ? (
+          <button className="button button-lime" onClick={onDone}>Back to dashboard <span aria-hidden="true">↗</span></button>
+        ) : details && <form className="review-form" onSubmit={submit}>
+          <fieldset className="rating-picker">
+            <legend>Your rating <span>Required</span></legend>
+            <div role="radiogroup" aria-label="Rate your tutoring session from 1 to 5 stars">
+              {Array.from({ length: 5 }, (_, index) => {
+                const value = index + 1;
+                return <button key={value} type="button" role="radio" aria-checked={rating === value} aria-label={`${value} star${value === 1 ? '' : 's'}`} className={value <= rating ? 'selected' : ''} onClick={() => setRating(value)}>★</button>;
+              })}
+            </div>
+          </fieldset>
+          <label className="review-feedback">Feedback <span>Optional</span><textarea value={feedback} onChange={(event) => setFeedback(event.target.value)} maxLength="1000" rows="4" placeholder="Anything you'd like us to know?" /></label>
+          {error && <div className="form-error" role="alert">{error}</div>}
+          <button className="button button-lime" disabled={busy || !rating}>{busy ? 'Submitting…' : 'Submit rating'} <span aria-hidden="true">↗</span></button>
+        </form>}
+        {error && !details && <div className="form-error" role="alert">{error}</div>}
+      </section>
+    </main>
   );
 }
 
@@ -572,6 +866,13 @@ function AdminPage({ onBack }) {
   const [classSessions, setClassSessions] = useState([]);
   const [liveClasses, setLiveClasses] = useState([]);
   const [playingUrl, setPlayingUrl] = useState('');
+  const [sessionFrom, setSessionFrom] = useState('');
+  const [sessionTo, setSessionTo] = useState('');
+  const [appliedSessionFilters, setAppliedSessionFilters] = useState({ from: '', to: '' });
+  const [selectedSessionId, setSelectedSessionId] = useState('');
+  const [selectedSession, setSelectedSession] = useState(null);
+  const [sessionLoadingId, setSessionLoadingId] = useState('');
+  const [assetAction, setAssetAction] = useState('');
   const [tab, setTab] = useState('tutors');
   const [classLoadingId, setClassLoadingId] = useState('');
   const [openId, setOpenId] = useState('');
@@ -581,11 +882,14 @@ function AdminPage({ onBack }) {
   const currentRole = tab === 'students' ? 'student' : 'tutor';
   const currentAccountBehaviours = tab === 'students' ? studentAccountBehaviours : tutorAccountBehaviours;
 
-  async function loadRecords(adminToken = token) {
+  async function loadRecords(adminToken = token, filters = appliedSessionFilters) {
+    const sessionQuery = new URLSearchParams({ status: 'ended' });
+    if (filters.from) sessionQuery.set('from', new Date(filters.from).toISOString());
+    if (filters.to) sessionQuery.set('to', new Date(filters.to).toISOString());
     const [students, tutors, sessions, live] = await Promise.all([
       request('/admin/students', { token: adminToken }),
       request('/admin/tutors', { token: adminToken }),
-      request('/admin/sessions?status=ended', { token: adminToken }),
+      request(`/admin/sessions?${sessionQuery}`, { token: adminToken }),
       request('/admin/live', { token: adminToken }),
     ]);
     setRecords({ students: students.records, tutors: tutors.records });
@@ -599,7 +903,7 @@ function AdminPage({ onBack }) {
       loadRecords().catch((loadError) => setError(loadError.message));
     }, 30 * 1000);
     return () => window.clearInterval(refreshTimer);
-  }, [token]);
+  }, [token, appliedSessionFilters.from, appliedSessionFilters.to]);
 
   async function login(event) {
     event.preventDefault();
@@ -648,7 +952,6 @@ function AdminPage({ onBack }) {
           name: editor.name,
           email: editor.email,
           classLevel: Number(editor.classLevel),
-          availability: editor.availability,
           accountBehaviour: editor.accountBehaviour,
         }
         : {
@@ -720,6 +1023,86 @@ function AdminPage({ onBack }) {
     }
   }
 
+  async function toggleSessionDetails(id) {
+    if (selectedSessionId === id) {
+      setSelectedSessionId('');
+      setSelectedSession(null);
+      return;
+    }
+    setSelectedSessionId(id);
+    setSelectedSession(null);
+    setSessionLoadingId(id);
+    try {
+      setSelectedSession(await request(`/admin/sessions/${id}`, { token }));
+    } catch (detailsError) {
+      setError(detailsError.message);
+      setSelectedSessionId('');
+    } finally {
+      setSessionLoadingId('');
+    }
+  }
+
+  async function applySessionFilters(event) {
+    event.preventDefault();
+    const filters = { from: sessionFrom, to: sessionTo };
+    setSelectedSessionId('');
+    setSelectedSession(null);
+    setError('');
+    try {
+      await loadRecords(token, filters);
+      setAppliedSessionFilters(filters);
+    } catch (filterError) {
+      setError(filterError.message);
+    }
+  }
+
+  async function clearSessionFilters() {
+    const filters = { from: '', to: '' };
+    setSessionFrom('');
+    setSessionTo('');
+    setSelectedSessionId('');
+    setSelectedSession(null);
+    setError('');
+    try {
+      await loadRecords(token, filters);
+      setAppliedSessionFilters(filters);
+    } catch (filterError) {
+      setError(filterError.message);
+    }
+  }
+
+  async function deleteClassAsset(kind) {
+    if (!selectedSession) return;
+    const isRecording = kind === 'recording';
+    const label = isRecording ? 'class recording' : 'doubt image';
+    if (!window.confirm(`Permanently delete this ${label}? This cannot be undone.`)) return;
+    const path = isRecording
+      ? `/admin/sessions/${selectedSession.session._id}/recording`
+      : `/admin/doubts/${selectedSession.doubt.id}/image`;
+    setAssetAction(kind);
+    setError('');
+    try {
+      const result = await request(path, { method: 'DELETE', token });
+      if (isRecording) {
+        setClassSessions((current) => current.map((item) => item._id === selectedSession.session._id
+          ? { ...item, recordingKey: null, recordingDeletedAt: result.recordingDeletedAt }
+          : item));
+        setSelectedSession((current) => current
+          ? { ...current, session: { ...current.session, recordingKey: null, recordingDeletedAt: result.recordingDeletedAt } }
+          : current);
+        setPlayingUrl('');
+      } else {
+        setSelectedSession((current) => current?.doubt
+          ? { ...current, doubt: { ...current.doubt, hasImage: false, imageUrl: null } }
+          : current);
+      }
+    } catch (deleteError) {
+      setError(deleteError.message);
+    } finally {
+      setAssetAction('');
+    }
+  }
+
   const accountRecords = records[tab] || [];
   const filteredRecords = behaviourFilter === 'All'
     ? accountRecords
@@ -748,19 +1131,65 @@ function AdminPage({ onBack }) {
           <section className="admin-class-card"><div className="card-title-row"><div><span className="eyebrow">LIVE NOW</span><h2>Active classes</h2></div><span>{liveClasses.length} active</span></div>
             {!liveClasses.length ? <p className="class-empty">No active classes.</p> : <div className="admin-live-rows">{liveClasses.map((item) => <div key={item.roomId}><code>{item.roomId}</code><span>{item.participants} participant{item.participants === 1 ? '' : 's'}</span><span>{Math.floor((item.elapsedSec || 0) / 60)} min</span></div>)}</div>}
           </section>
-          <section className="admin-class-card"><div className="card-title-row"><div><span className="eyebrow">CLASS HISTORY</span><h2>Recent classes</h2></div><span>Latest {classSessions.length}</span></div>
-            {!classSessions.length ? <p className="class-empty">Completed classes will appear here.</p> : <div className="admin-class-history">{classSessions.map((item) => <div className="admin-class-history-row" key={item._id}><div><strong>{new Date(item.startedAt).toLocaleString()}</strong><span>{item.participants?.map((participant) => participant.role).join(' & ') || 'Class'} · {Math.floor((item.durationSec || 0) / 60)} min</span></div>{item.recordingKey ? <button className="text-button" onClick={() => playAdminRecording(item._id)} disabled={classLoadingId === item._id}>{classLoadingId === item._id ? 'Loading…' : 'Watch recording ↗'}</button> : <span>Recording unavailable</span>}</div>)}</div>}
+          <section className="admin-class-card"><div className="card-title-row"><div><span className="eyebrow">CLASS HISTORY</span><h2>Recent classes</h2></div><span>{classSessions.length} matching</span></div>
+            <form className="admin-session-filters" onSubmit={applySessionFilters}>
+              <label>From date and time<input type="datetime-local" value={sessionFrom} onChange={(event) => setSessionFrom(event.target.value)} /></label>
+              <label>To date and time<input type="datetime-local" value={sessionTo} onChange={(event) => setSessionTo(event.target.value)} /></label>
+              <button className="button button-lime">Filter</button>
+              <button type="button" className="button button-quiet" onClick={clearSessionFilters}>Clear</button>
+            </form>
+            {!classSessions.length ? <p className="class-empty">No completed classes match this date and time range.</p> : <div className="admin-class-history">{classSessions.map((item) => <div className="admin-class-history-entry" key={item._id}>
+              <div className="admin-class-history-row">
+                <div><strong>{new Date(item.startedAt).toLocaleString()}</strong><span>{item.secondJoinedAt ? 'Both participants joined' : 'Solo or unjoined'} · {Math.floor((item.durationSec || 0) / 60)} min · {item.endReason || 'End reason unavailable'}</span></div>
+                <div className="admin-class-actions">
+                  <button className="text-button" onClick={() => toggleSessionDetails(item._id)} disabled={sessionLoadingId === item._id}>{sessionLoadingId === item._id ? 'Loading…' : selectedSessionId === item._id ? 'Hide details' : 'View details'}</button>
+                  {item.recordingKey
+                    ? <button className="text-button" onClick={() => playAdminRecording(item._id)} disabled={classLoadingId === item._id}>{classLoadingId === item._id ? 'Loading…' : 'Watch recording ↗'}</button>
+                    : <span>{item.recordingDeletedAt ? 'Recording deleted by admin' : 'Recording unavailable'}</span>}
+                </div>
+              </div>
+              {selectedSessionId === item._id && (sessionLoadingId === item._id || !selectedSession
+                ? <p className="class-empty">Loading session details…</p>
+                : <div className="admin-session-detail">
+                  <div className="admin-session-facts">
+                    <div><span>Started</span><strong>{new Date(selectedSession.session.startedAt).toLocaleString()}</strong></div>
+                    <div><span>Second participant joined</span><strong>{selectedSession.session.secondJoinedAt ? new Date(selectedSession.session.secondJoinedAt).toLocaleString() : 'Not recorded'}</strong></div>
+                    <div><span>Ended</span><strong>{selectedSession.session.endedAt ? new Date(selectedSession.session.endedAt).toLocaleString() : 'Still live'}</strong></div>
+                    <div><span>Duration</span><strong>{Math.floor((selectedSession.session.durationSec || 0) / 60)}m {(selectedSession.session.durationSec || 0) % 60}s</strong></div>
+                    <div><span>End reason</span><strong>{selectedSession.session.endReason || 'Not recorded'}</strong></div>
+                    <div><span>Ended by</span><strong>{selectedSession.session.endedByRole === 'student' ? 'Student' : selectedSession.session.endedByRole === 'tutor' ? 'Tutor' : selectedSession.session.endedByRole ? 'Participant (role unavailable)' : 'System'}</strong></div>
+                    <div><span>Session rating</span><strong>{selectedSession.session.rating ? `${selectedSession.session.rating}/5` : 'Not rated'}</strong></div>
+                    <div><span>Rated at</span><strong>{selectedSession.session.reviewedAt ? new Date(selectedSession.session.reviewedAt).toLocaleString() : '—'}</strong></div>
+                    <div><span>Recording</span><strong>{selectedSession.session.recordingDeletedAt ? 'Deleted by admin' : selectedSession.session.recordingKey ? 'Available' : 'Unavailable'}</strong></div>
+                  </div>
+                  {selectedSession.session.feedback && <p className="admin-session-feedback"><strong>Student feedback:</strong> {selectedSession.session.feedback}</p>}
+                  <div className="admin-session-people">
+                    <section><h3>Student</h3><strong>{selectedSession.student?.name || 'Deleted account'}</strong><span>{selectedSession.student?.email || 'Email unavailable'}</span><span>{selectedSession.student?.classLevel ? `Class ${selectedSession.student.classLevel}` : 'Class unavailable'}</span></section>
+                    <section><h3>Tutor</h3><strong>{selectedSession.tutor?.name || 'Deleted account'}</strong><span>{selectedSession.tutor?.email || 'Email unavailable'}</span><span>{selectedSession.tutor?.subjects?.join(', ') || 'Subjects unavailable'}</span></section>
+                  </div>
+                  <section className="admin-session-participants"><h3>Participants who joined</h3>
+                    {!selectedSession.participantAttendanceKnown && <p>Exact attendance is unavailable for this older session; the records below may show assigned participants.</p>}
+                    {!selectedSession.participants.length ? <span>No participants recorded.</span> : selectedSession.participants.map((participant) => <div key={`${participant.role}-${participant.userId}`}><strong>{participant.name}</strong><span>{participant.role} · {participant.email || participant.userId}</span><span>{participant.joinedAt ? new Date(participant.joinedAt).toLocaleString() : 'Join time unavailable'}</span></div>)}
+                  </section>
+                  {selectedSession.doubt && <section className="admin-session-doubt"><h3>Doubt details</h3><p><strong>{selectedSession.doubt.subject} · Class {selectedSession.doubt.classLevel}</strong></p><p>{selectedSession.doubt.question || 'Image-only doubt'}</p>
+                    {selectedSession.doubt.hasImage && selectedSession.doubt.imageUrl && <img src={selectedSession.doubt.imageUrl} alt="Image attached to the doubt" />}
+                    {selectedSession.doubt.hasImage && !selectedSession.doubt.imageUrl && <p>The image is stored but cannot currently be previewed.</p>}
+                    {selectedSession.doubt.hasImage && <button className="text-button delete-account-button" onClick={() => deleteClassAsset('image')} disabled={assetAction === 'image'}>{assetAction === 'image' ? 'Deleting…' : 'Delete doubt image'}</button>}
+                  </section>}
+                  {selectedSession.session.recordingKey && <button className="text-button delete-account-button" onClick={() => deleteClassAsset('recording')} disabled={assetAction === 'recording'}>{assetAction === 'recording' ? 'Deleting…' : 'Delete class recording'}</button>}
+                </div>)}
+            </div>)}</div>}
           </section>
         </div> : <>
         <div className="admin-table-wrap">
           <table className="admin-table">
-            <thead><tr><th>Name & email</th><th>{tab === 'tutors' ? 'Availability' : 'Class'}</th><th>{tab === 'tutors' ? 'Team review & account behaviour' : 'Account behaviour & availability'}</th><th>Last updated</th><th /></tr></thead>
+            <thead><tr><th>Name & email</th><th>{tab === 'tutors' ? 'Availability' : 'Class'}</th><th>{tab === 'tutors' ? 'Team review & account behaviour' : 'Account behaviour'}</th><th>Last updated</th><th /></tr></thead>
             <tbody>{filteredRecords.map((record) => (
               <React.Fragment key={record._id}>
                 <tr>
                   <td><strong>{record.name}</strong><small>{record.email}</small></td>
                   <td>{tab === 'tutors' ? <span className={`status-pill${record.accountStatus === 'online' ? ' status-online' : ''}`}><i />{record.accountStatus}</span> : `Class ${record.classLevel}`}</td>
-                  <td>{tab === 'tutors' ? <>{record.reviewStatus || 'Good'}<small>Account behaviour: {record.accountBehaviour || 'New'}</small></> : <>{record.accountBehaviour || 'New'}<small>Availability: {record.availability || 'Not busy'}</small></>}</td>
+                  <td>{tab === 'tutors' ? <>{record.reviewStatus || 'Good'}<small>Account behaviour: {record.accountBehaviour || 'New'}</small></> : record.accountBehaviour || 'New'}</td>
                   <td>{new Date(record.updatedAt).toLocaleDateString()}</td>
                   <td className="admin-row-actions"><button className="text-button" onClick={() => beginEdit(record)}>{openId === record._id ? 'Close' : 'Manage ↗'}</button><button className="text-button delete-account-button" onClick={() => deleteRecord(record)} disabled={busy}>Delete</button></td>
                 </tr>
@@ -773,7 +1202,6 @@ function AdminPage({ onBack }) {
                       {tab === 'students' ? <>
                         <label>Class<select name="classLevel" value={editor.classLevel} onChange={updateEditor}>{Array.from({ length: 12 }, (_, index) => <option key={index + 1} value={index + 1}>Class {index + 1}</option>)}</select></label>
                         <label>Account behaviour<select name="accountBehaviour" value={editor.accountBehaviour} onChange={updateEditor}>{currentAccountBehaviours.map((behaviour) => <option key={behaviour} value={behaviour}>{behaviour}</option>)}</select></label>
-                        <label>Availability<select name="availability" value={editor.availability} onChange={updateEditor}>{['Not busy', 'Busy'].map((status) => <option key={status} value={status}>{status}</option>)}</select></label>
                       </> : <>
                         <div className="form-pair">
                           <label>Teaches from class<select name="teachesFrom" value={editor.teachesFrom} onChange={updateEditor}>{Array.from({ length: 8 }, (_, index) => <option key={index + 5} value={index + 5}>Class {index + 5}</option>)}</select></label>
@@ -785,7 +1213,10 @@ function AdminPage({ onBack }) {
                           <label>Rating<input name="rating" type="number" min="0" max="5" step="0.1" value={editor.rating} onChange={updateEditor} /></label>
                           <label>Rating count<input name="ratingCount" type="number" min="0" step="1" value={editor.ratingCount} onChange={updateEditor} /></label>
                         </div>
-                        <label>Availability<select name="accountStatus" value={editor.accountStatus} onChange={updateEditor}>{['online', 'offline', 'busy'].map((status) => <option key={status} value={status}>{status}</option>)}</select></label>
+                        <label>Availability<select name="accountStatus" value={editor.accountStatus} disabled={editor.accountStatus === 'busy'} onChange={updateEditor}>
+                          {['online', 'offline'].map((status) => <option key={status} value={status}>{status}</option>)}
+                          {editor.accountStatus === 'busy' && <option value="busy">busy · in session</option>}
+                        </select></label>
                         <label>Team review<select name="reviewStatus" value={editor.reviewStatus} onChange={updateEditor}>
                           {[...tutorReviewStatuses, ...(editor.reviewStatus && !tutorReviewStatuses.includes(editor.reviewStatus) ? [editor.reviewStatus] : [])].map((status) => <option key={status} value={status}>{status}</option>)}
                         </select></label>
@@ -818,20 +1249,26 @@ function App() {
   const initialPage = initialPath === '/admin' ? 'admin'
     : initialPath === '/auth' ? 'auth'
       : initialCallRoom ? (savedToken ? 'call' : 'auth')
+        : initialReviewSession ? (savedToken ? 'review' : 'auth')
         : 'home';
   const [page, setPage] = useState(initialPage);
   const [mode, setMode] = useState(new URLSearchParams(window.location.search).get('mode') || 'signup');
   const [role, setRole] = useState(new URLSearchParams(window.location.search).get('role') || 'student');
   const [profile, setProfile] = useState(null);
   const [returnToCall, setReturnToCall] = useState(initialCallRoom && !savedToken ? initialPath : '');
+  const [returnToReview, setReturnToReview] = useState(initialReviewSession && !savedToken ? initialReviewSession : '');
+  const [reviewSessionId, setReviewSessionId] = useState(initialReviewSession);
   const [checkingSession, setCheckingSession] = useState(initialPage === 'call');
 
   useEffect(() => {
-    if (!['home', 'call'].includes(page) || (page === 'call' && profile)) return;
+    if (!['home', 'call', 'review'].includes(page) || (['call', 'review'].includes(page) && profile)) return;
     const token = localStorage.getItem('filo-token');
     if (!token) {
       if (page === 'call') {
         setReturnToCall(window.location.pathname);
+        setPage('auth');
+      } else if (page === 'review') {
+        setReturnToReview(initialReviewSession);
         setPage('auth');
       }
       return;
@@ -847,6 +1284,9 @@ function App() {
         if (page === 'call') {
           setReturnToCall(window.location.pathname);
           setPage('auth');
+        } else if (page === 'review') {
+          setReturnToReview(initialReviewSession);
+          setPage('auth');
         }
       })
       .finally(() => setCheckingSession(false));
@@ -860,6 +1300,10 @@ function App() {
       else if (path.startsWith('/call/')) {
         setReturnToCall('');
         setPage(localStorage.getItem('filo-token') ? 'call' : 'auth');
+      } else if (path.startsWith('/review/')) {
+        const sessionId = path.match(/^\/review\/([a-f\d]{24})\/?$/i)?.[1] || '';
+        setReviewSessionId(sessionId);
+        setPage(localStorage.getItem('filo-token') ? 'review' : 'auth');
       } else setPage(profile ? 'dashboard' : 'home');
     };
     window.addEventListener('popstate', handlePopState);
@@ -884,16 +1328,41 @@ function App() {
     window.history.pushState({}, '', '/');
   }
 
-  function startClass() {
-    const room = randomRoomId();
-    window.history.pushState({}, '', `/call/${room}`);
+  const joinSession = useCallback((roomId) => {
+    window.history.pushState({}, '', `/call/${roomId}`);
     setPage('call');
-  }
+  }, []);
 
-  function joinClass(room) {
-    window.history.pushState({}, '', `/call/${room}`);
-    setPage('call');
-  }
+  const startReview = useCallback((sessionId) => {
+    setReviewSessionId(sessionId);
+    setPage('review');
+    window.history.pushState({}, '', `/review/${sessionId}`);
+  }, []);
+
+  const handleSessionEnded = useCallback(async (sessionId) => {
+    if (profile?.role === 'tutor') {
+      try {
+        const data = await request('/me', { token: localStorage.getItem('filo-token') });
+        setProfile(data.profile);
+      } catch (refreshError) {
+        console.error('Could not refresh tutor profile after the session:', refreshError.message);
+      }
+      setPage('dashboard');
+      window.history.pushState({}, '', '/');
+      return;
+    }
+    if (!sessionId) {
+      setPage('dashboard');
+      window.history.pushState({}, '', '/');
+      return;
+    }
+    startReview(sessionId);
+  }, [profile, startReview]);
+
+  const finishReview = useCallback(() => {
+    setPage('dashboard');
+    window.history.pushState({}, '', '/');
+  }, []);
 
   if (page === 'admin') return <AdminPage onBack={() => { setPage('home'); window.history.pushState({}, '', '/'); }} />;
   if (page === 'auth') return <AuthPage mode={mode} role={role} onMode={setMode} onRole={setRole} onSuccess={(savedProfile) => {
@@ -902,6 +1371,11 @@ function App() {
       window.history.pushState({}, '', returnToCall);
       setReturnToCall('');
       setPage('call');
+    } else if (returnToReview) {
+      window.history.pushState({}, '', `/review/${returnToReview}`);
+      setReviewSessionId(returnToReview);
+      setReturnToReview('');
+      setPage('review');
     } else {
       setPage('dashboard');
       window.history.pushState({}, '', '/');
@@ -910,9 +1384,10 @@ function App() {
   if (page === 'call') {
     const roomId = window.location.pathname.match(/^\/call\/([a-zA-Z0-9_-]{3,80})\/?$/)?.[1];
     if (!roomId) return <Home onOpenAuth={openAuth} />;
-    return profile && !checkingSession ? <Call key={roomId} roomId={roomId} /> : <div className="admin-loading">Preparing your class…</div>;
+    return profile && !checkingSession ? <Call key={roomId} roomId={roomId} onSessionEnded={handleSessionEnded} /> : <div className="admin-loading">Preparing your session…</div>;
   }
-  if (page === 'dashboard' && profile) return <Dashboard profile={profile} onLogout={logout} onStartClass={startClass} onJoinClass={joinClass} />;
+  if (page === 'review' && profile?.role === 'student' && reviewSessionId) return <ReviewPage sessionId={reviewSessionId} onDone={finishReview} />;
+  if (page === 'dashboard' && profile) return <Dashboard profile={profile} onLogout={logout} onJoinSession={joinSession} onReviewSession={startReview} />;
   return <Home onOpenAuth={openAuth} />;
 }
 

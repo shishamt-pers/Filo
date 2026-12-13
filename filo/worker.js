@@ -5,7 +5,8 @@ import os from "node:os";
 import jwt from "jsonwebtoken";
 import { WebSocketServer, WebSocket } from "ws";
 import { S3Client, HeadBucketCommand, CreateBucketCommand, CreateMultipartUploadCommand, UploadPartCommand, CompleteMultipartUploadCommand, AbortMultipartUploadCommand } from "@aws-sdk/client-s3";
-import { connectMongo, Session } from "./lib/model.js";
+import { connectMongo, Doubt, Session } from "./lib/model.js";
+import { Student, Tutor } from "./server/models.js";
 
 const port = Number(process.env.WORKER_PORT || 8787);
 const maxDuration = Number(process.env.MAX_CALL_DURATION_MS || 1_500_000);
@@ -17,6 +18,8 @@ const sessions = new Map();
 const roomInitializations = new Map();
 let recordingStorageReady = false;
 const heartbeatIntervalMs = 5_000;
+const unjoinedSessionTimeoutMs = 5 * 60_000;
+const recordingStopTimeoutMs = 5_000;
 const s3 = new S3Client({
   endpoint: process.env.AWS_ENDPOINT_URL_S3,
   region: process.env.AWS_REGION || "auto",
@@ -41,7 +44,7 @@ function safeRoomId(value) {
 function snapshot(room) {
   return [...room.peers.values()].map(peer => ({
     id: peer.id,
-    role: peer.role,
+    role: peer.accountRole,
     quality: peer.quality,
     note: peer.note,
   }));
@@ -77,18 +80,19 @@ async function ensureRecordingBucket() {
 
 async function createRoom(roomId) {
   await connectMongo();
-  const previous = await Session.findOne({ roomId }).select("_id").lean();
-  if (previous) throw new Error("ROOM_ALREADY_ENDED");
-  const startedAt = new Date();
-  const doc = await Session.create({ roomId, status: "live", startedAt });
+  const doc = await Session.findOne({ roomId, status: "live" })
+    .select("_id startedAt studentId tutorId doubtId").lean();
+  if (!doc) throw new Error("ROOM_NOT_FOUND");
   return {
-    roomId, dbId: doc._id, startedAt, secondJoinedAt: null, peers: new Map(),
+    roomId, dbId: doc._id, startedAt: doc.startedAt, studentId: doc.studentId,
+    tutorId: doc.tutorId, doubtId: doc.doubtId, secondJoinedAt: null, peers: new Map(),
     warningTimer: null, endTimer: null, ending: false, recording: null, recordingKey: null,
   };
 }
 
 async function recoverSessions() {
-  const stale = await Session.find({ status: "live" }).select("_id startedAt secondJoinedAt").lean();
+  const stale = await Session.find({ status: "live" })
+    .select("_id startedAt secondJoinedAt studentId tutorId doubtId").lean();
   if (!stale.length) return;
   const endedAt = new Date();
   await Session.bulkWrite(stale.map(session => ({
@@ -100,6 +104,71 @@ async function recoverSessions() {
       } },
     },
   })));
+  await Promise.all(stale.flatMap(session => [
+    session.studentId
+      ? Student.updateOne({ _id: session.studentId }, {
+        $set: { availability: "Not busy", activeDoubtId: null },
+      })
+      : Promise.resolve(),
+    session.tutorId
+      ? Tutor.updateOne({ _id: session.tutorId, accountStatus: "busy" }, {
+        $set: { accountStatus: "online" },
+      })
+      : Promise.resolve(),
+    session.doubtId
+      ? Doubt.updateOne({ _id: session.doubtId, status: { $in: ["pending", "accepted"] } }, {
+        $set: { status: "ended" },
+      })
+      : Promise.resolve(),
+  ]));
+}
+
+async function expireUnjoinedSessions() {
+  const cutoff = new Date(Date.now() - unjoinedSessionTimeoutMs);
+  const stale = await Session.find({
+    status: "live",
+    secondJoinedAt: null,
+    startedAt: { $lt: cutoff },
+  }).select("_id roomId startedAt studentId tutorId doubtId").lean();
+  for (const session of stale) {
+    const room = sessions.get(session.roomId);
+    if (room && !room.secondJoinedAt) {
+      await endRoom(room, "connection_lost");
+      continue;
+    }
+    if (room) continue;
+    const endedAt = new Date();
+    const result = await Session.updateOne({
+      _id: session._id,
+      status: "live",
+      secondJoinedAt: null,
+    }, {
+      $set: {
+        status: "ended",
+        endedAt,
+        endReason: "connection_lost",
+        durationSec: Math.max(0, Math.floor((endedAt - session.startedAt) / 1000)),
+      },
+    });
+    if (!result.modifiedCount) continue;
+    await Promise.all([
+      session.studentId
+        ? Student.updateOne({ _id: session.studentId }, {
+          $set: { availability: "Not busy", activeDoubtId: null },
+        })
+        : Promise.resolve(),
+      session.tutorId
+        ? Tutor.updateOne({ _id: session.tutorId, accountStatus: "busy" }, {
+          $set: { accountStatus: "online" },
+        })
+        : Promise.resolve(),
+      session.doubtId
+        ? Doubt.updateOne({ _id: session.doubtId, status: { $in: ["pending", "accepted"] } }, {
+          $set: { status: "ended" },
+        })
+        : Promise.resolve(),
+    ]);
+  }
 }
 
 async function getRoom(roomId) {
@@ -162,8 +231,27 @@ async function endRoom(room, reason, endedBy = null) {
   clearTimeout(room.warningTimer);
   clearTimeout(room.endTimer);
   const endedAt = new Date();
+  const recording = room.recording;
+  if (recording && !recording.starting) {
+    const recorderPeer = [...room.peers.values()].find(peer => peer.id === recording.recorderId);
+    if (recorderPeer) send(recorderPeer.socket, "record:stop_requested");
+    let timeout;
+    const stopped = await Promise.race([
+      recording.stoppedPromise.then(() => true),
+      new Promise(resolve => { timeout = setTimeout(() => resolve(false), recordingStopTimeoutMs); }),
+    ]);
+    clearTimeout(timeout);
+    if (!stopped) {
+      console.warn("Recorder did not finish in time; saving the uploaded recording parts.");
+      try {
+        await saveRecording(room);
+      } catch (error) {
+        console.error("Could not save room recording:", error.message);
+      }
+    }
+  }
   broadcast(room, "call_ended", {
-    reason, endedByRole: endedBy?.role || null, endedByPeerId: endedBy?.id || null,
+    reason, endedByRole: endedBy?.accountRole || null,
   });
   for (const peer of room.peers.values()) {
     peer.socket.removeAllListeners("close");
@@ -174,7 +262,7 @@ async function endRoom(room, reason, endedBy = null) {
       $set: {
         status: "ended", endedAt,
         durationSec: Math.max(0, Math.floor((endedAt - (room.secondJoinedAt || room.startedAt)) / 1000)),
-        endReason: reason, endedByRole: endedBy?.role || null,
+        endReason: reason, endedByRole: endedBy?.accountRole || null,
         endedByPeerId: endedBy?.id || null, recordingKey: room.recordingKey,
       },
     });
@@ -182,7 +270,28 @@ async function endRoom(room, reason, endedBy = null) {
     console.error("Could not finalize session record:", error.message);
   }
   try {
-    const recordingKey = await saveRecording(room);
+    await Promise.all([
+      room.studentId
+        ? Student.updateOne({ _id: room.studentId }, {
+          $set: { availability: "Not busy", activeDoubtId: null },
+        })
+        : Promise.resolve(),
+      room.tutorId
+        ? Tutor.updateOne({ _id: room.tutorId, accountStatus: "busy" }, {
+          $set: { accountStatus: "online" },
+        })
+        : Promise.resolve(),
+      room.doubtId
+        ? Doubt.updateOne({ _id: room.doubtId, status: { $in: ["pending", "accepted"] } }, {
+          $set: { status: "ended" },
+        })
+        : Promise.resolve(),
+    ]);
+  } catch (error) {
+    console.error("Could not release session participants:", error.message);
+  }
+  try {
+    const recordingKey = room.recordingKey || await saveRecording(room);
     if (recordingKey) {
       room.recordingKey = recordingKey;
       await Session.updateOne({ _id: room.dbId }, { $set: { recordingKey } });
@@ -229,10 +338,13 @@ async function startRecording(room, peer) {
       return;
     }
     const token = crypto.randomBytes(32).toString("base64url");
+    let resolveStopped;
+    const stoppedPromise = new Promise(resolve => { resolveStopped = resolve; });
     room.recording = {
       key, uploadId: created.UploadId, token, recorderId: peer.id, partNumber: 1,
       parts: [], pending: Buffer.alloc(0), size: 0, finished: false, failed: false,
       closing: false, queue: Promise.resolve(), finishPromise: null,
+      stoppedPromise, resolveStopped,
     };
     broadcast(room, "record:started", { by: peer.id });
     send(peer.socket, "record:upload_token", { token, uploadUrl: `${process.env.PUBLIC_WORKER_HTTP_URL || `http://localhost:${port}`}/recording/${room.roomId}` });
@@ -259,6 +371,7 @@ async function stopRoomRecording(room) {
     throw error;
   } finally {
     if (room.recording === recording) room.recording = null;
+    recording.resolveStopped?.();
   }
 }
 
@@ -304,7 +417,9 @@ async function uploadChunk(req, roomId, res) {
       res.writeHead(204).end();
     } catch (error) {
       console.error("Recording upload failed:", error.message);
-      res.writeHead(413).end(error.message);
+      const tooLarge = error.message.includes("exceeds");
+      const status = tooLarge ? 413 : error.message === "Empty recording chunk" ? 400 : 502;
+      res.writeHead(status).end(status === 502 ? "Could not store recording chunk." : error.message);
     }
     return;
   }
@@ -379,6 +494,10 @@ const heartbeat = setInterval(() => {
   }
 }, heartbeatIntervalMs);
 heartbeat.unref();
+const sessionExpiry = setInterval(() => {
+  expireUnjoinedSessions().catch(error => console.error("Could not expire unjoined sessions:", error.message));
+}, 30_000);
+sessionExpiry.unref();
 
 server.on("upgrade", (req, socket, head) => {
   const url = new URL(req.url, "http://localhost");
@@ -401,18 +520,29 @@ wss.on("connection", async (socket, roomId, ticket) => {
     try {
       identity = jwt.verify(ticket || "", process.env.JWT_SECRET, { audience: "filo-call" });
       if (identity.roomId !== roomId || !/^[a-f\d]{24}$/i.test(identity.id) ||
+        !/^[a-f\d]{24}$/i.test(identity.sessionId) ||
         !["student", "tutor"].includes(identity.role)) throw new Error("Invalid call ticket");
     } catch {
       socket.close(1008, "Sign in to join this class");
       return;
     }
     const room = await getRoom(roomId);
+    if (String(room.dbId) !== identity.sessionId ||
+      (identity.role === "student" && room.studentId !== identity.id) ||
+      (identity.role === "tutor" && room.tutorId !== identity.id)) {
+      socket.close(1008, "This tutoring session is not assigned to your account");
+      return;
+    }
     if (socket.readyState !== WebSocket.OPEN) {
       if (!room.peers.size) await endRoom(room, "connection_lost");
       return;
     }
     if (room?.ending || room?.peers.size >= 2) {
       socket.close(1008, room.ending ? "Room has ended" : "Room is full");
+      return;
+    }
+    if ([...room.peers.values()].some(peer => peer.accountId === identity.id)) {
+      socket.close(1008, "This participant is already in the session");
       return;
     }
     const peer = {
@@ -422,13 +552,13 @@ wss.on("connection", async (socket, roomId, ticket) => {
       accountRole: identity.role,
     };
     await Session.updateOne({ _id: room.dbId }, {
-      $addToSet: { participants: { userId: identity.id, role: identity.role } },
+      $addToSet: { participants: { userId: identity.id, role: identity.role, joinedAt: new Date() } },
     });
     const existing = [...room.peers.values()][0];
     room.peers.set(socket, peer);
-    send(socket, "joined", { id: peer.id, role: peer.role, peers: snapshot(room), maxParticipants: 2 });
+    send(socket, "joined", { id: peer.id, role: peer.accountRole, peers: snapshot(room), maxParticipants: 2 });
     if (existing) {
-      send(existing.socket, "peer_joined", { peer: { id: peer.id, role: peer.role } });
+      send(existing.socket, "peer_joined", { peer: { id: peer.id, role: peer.accountRole } });
       startCall(room, peer);
     }
 
@@ -439,9 +569,6 @@ wss.on("connection", async (socket, roomId, ticket) => {
         if (message.type === "signal" && room.peers.size === 2 && message.data && typeof message.data === "object") {
           const other = [...room.peers.values()].find(p => p !== peer);
           if (other) send(other.socket, "signal", { from: peer.id, data: message.data });
-        } else if (message.type === "chat" && room.peers.size === 2 && typeof message.text === "string") {
-          const text = message.text.trim().slice(0, 2000);
-          if (text) broadcast(room, "chat", { id: crypto.randomUUID(), from: peer.id, text, at: Date.now() });
         } else if (message.type === "telemetry") {
           const q = message.quality;
           if (!q || !["Excellent", "Good", "Fair", "Poor", "Unknown"].includes(q.level)) return;
@@ -469,7 +596,7 @@ wss.on("connection", async (socket, roomId, ticket) => {
     });
     socket.on("error", error => console.error("WebSocket error:", error.message));
   } catch (error) {
-    if (error.message === "ROOM_ALREADY_ENDED") socket.close(1008, "Room has ended");
+    if (error.message === "ROOM_NOT_FOUND") socket.close(1008, "Tutoring session not available");
     else {
       console.error("Could not initialize room:", error.message);
       socket.close(1011, "Room initialization failed");
@@ -492,6 +619,7 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
     if (stopping) return;
     stopping = true;
     clearInterval(heartbeat);
+    clearInterval(sessionExpiry);
     const forced = setTimeout(() => process.exit(1), 10_000);
     forced.unref();
     Promise.all([...sessions.values()].map(room => endRoom(room, "closed"))).finally(() => {

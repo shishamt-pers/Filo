@@ -86,7 +86,7 @@ async function allowLogin(req) {
   const attempt = await LoginThrottle.findOneAndUpdate(
     { key, windowEnds: { $gt: now }, count: { $lt: 10 } },
     { $inc: { count: 1 } },
-    { new: true, projection: { count: 1 } },
+    { returnDocument: "after", projection: { count: 1 } },
   ).lean();
   return Boolean(attempt);
 }

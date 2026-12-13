@@ -18,6 +18,7 @@ const studentSchema = new Schema({
     enum: ['Busy', 'Not busy'],
     default: 'Not busy',
   },
+  activeDoubtId: { type: String, default: null },
   accountBehaviour: {
     type: String,
     enum: ['New', 'Flagged', 'Normal', 'Marked for deletion', 'Suspended'],

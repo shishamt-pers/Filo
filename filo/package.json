@@ -10,7 +10,8 @@
     "build": "vite build",
     "start": "concurrently --kill-others \"node server/index.js\" \"node worker.js\"",
     "start:worker": "node worker.js",
-    "check": "node --check server/index.js && node --check server/models.js && node --check worker.js && node --check lib/model.js"
+    "check": "node --check server/index.js && node --check server/models.js && node --check worker.js && node --check lib/model.js && node --check lib/session-date-range.js",
+    "test": "node --test"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
