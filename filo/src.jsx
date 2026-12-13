@@ -492,7 +492,6 @@ export function Call({ roomId, onSessionEnded }) {
     </header>
     {error && <div className="notice error-notice">{error}<button onClick={leave}>Back to dashboard</button></div>}
     {sessionDoubt?.question && <div className="notice session-question"><strong>{sessionDoubt.subject} · Class {sessionDoubt.classLevel}</strong><p>{sessionDoubt.question}</p></div>}
-    {recording && <div className="notice record-notice"><span className="record-dot" /> This tutoring session is being recorded automatically, as disclosed before sign-in.</div>}
     {recordingError && <div className="notice error-notice">{recordingError}</div>}
     <section className="call-layout">
       <div className="stage">
@@ -512,7 +511,6 @@ export function Call({ roomId, onSessionEnded }) {
           <button className={`control ${muted ? "active" : ""}`} onClick={() => { streamRef.current?.getAudioTracks().forEach(t => { t.enabled = muted; }); setMuted(!muted); }}><span>{muted ? "◌" : "◖"}</span>{muted ? "Unmute" : "Mute"}</button>
           <button className={`control ${cameraOff ? "active" : ""}`} onClick={() => { streamRef.current?.getVideoTracks().forEach(t => { t.enabled = cameraOff; }); setCameraOff(!cameraOff); }}><span>▣</span>{cameraOff ? "Camera on" : "Camera off"}</button>
         </div>
-        <p className="consent-caption">Tutoring sessions are recorded automatically and saved securely. Recording starts when both people join.</p>
       </div>
     </section>
   </main>;

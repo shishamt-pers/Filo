@@ -256,10 +256,6 @@ function AuthPage({ mode, role, onMode, onRole, onSuccess, onBack }) {
             <h2>{isSignup ? 'Make yourself at home.' : 'Welcome back.'}</h2>
             <p>{isSignup ? 'A few details and you’re all set.' : 'Pick up right where you left off.'}</p>
           </div>
-          <div className="recording-disclosure" role="note">
-            <strong>Class recording notice</strong>
-            <p>Every live class is recorded automatically, compressed, and securely stored. Recordings are available to the student and teacher who joined that class; authorized Filo administrators can also access them.</p>
-          </div>
           <form onSubmit={submit} className="auth-form">
             {isSignup && <label>Your name<input name="name" value={values.name} onChange={update} placeholder={isTutor ? 'How students know you' : 'What should we call you?'} required autoComplete="name" /></label>}
             <label>Email address<input name="email" type="email" value={values.email} onChange={update} placeholder="you@example.com" required autoComplete="email" /></label>
